@@ -1,0 +1,6 @@
+Flask>=3.1,<4
+gunicorn>=23,<24
+cryptography>=44,<47
+Pillow>=11,<13
+regex>=2025.1
+tzdata>=2025.2,<2027
