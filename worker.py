@@ -361,6 +361,7 @@ class Runner:
                 automation["times"] = list(times)
             with _transaction(db):
                 self._expire_old_scheduled(db, tick_now)
+                self._prune(db)
                 if bool(automation.get("enabled", False)):
                     self._enqueue_due_slots(db, automation, tick_now)
                 job = self._claim_one(db, automation, tick_now)
@@ -387,6 +388,14 @@ class Runner:
             ).rowcount
             if changed:
                 _audit(db, now, "warning", f"Expired stale scheduled job {row['id']}")
+
+    def _prune(self, db: sqlite3.Connection) -> None:
+        """Keep audit logs and finished-job caption markers bounded."""
+        db.execute("DELETE FROM audit WHERE id NOT IN (SELECT id FROM audit ORDER BY id DESC LIMIT 500)")
+        db.execute(
+            "DELETE FROM runtime WHERE key LIKE 'prepared_caption:%' "
+            "AND substr(key, 18) IN (SELECT id FROM jobs WHERE status IN ('succeeded','failed'))"
+        )
 
     def _enqueue_due_slots(self, db: sqlite3.Connection, automation: Mapping[str, Any], now: int) -> None:
         try:

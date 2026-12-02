@@ -40,7 +40,7 @@ DEFAULTS = {
                temperature=0.8, emojis=False, hashtags=False, verified_at=None),
     'bluesky': dict(handle='', did=None, display_name=None, verified_at=None),
     'blogger': dict(url='', enabled=False, placement='end'),
-    'automation': dict(enabled=False, timezone='Asia/Kolkata', times=['09:00'], reuse=False, avoid_recent=5, enabled_since=0),
+    'automation': dict(enabled=False, timezone='Asia/Kolkata', times=['10:00'], reuse=True, avoid_recent=5, enabled_since=0),
 }
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS admin (id INTEGER PRIMARY KEY CHECK (id=1), username TEXT NOT NULL, pw_hash TEXT NOT NULL);
@@ -71,6 +71,44 @@ class InputError(Exception):
     def __init__(self, message, status=400):
         super().__init__(message)
         self.status = status
+
+
+def env_first(*names):
+    """First non-empty env var among the given names (aliases included)."""
+    for name in names:
+        value = os.getenv(name)
+        if value and value.strip():
+            return value.strip()
+    return ''
+
+
+# Simple env vars only - no DATA_DIR / COOKIE_SECURE / storage-limit vars.
+# BLUESKY_USERNAME, BLUESKY_APP_PASSWORD, LLM_API_KEY, LLM_BASE_URL,
+# LLM_MODEL, BLOGGER_LINK, plus ADMIN_PASSWORD for the dashboard login.
+ENV_VARS = {
+    'bluesky_username': ('BLUESKY_USERNAME', 'BLUESKY_HANDLE', 'BSKY_USERNAME'),
+    'bluesky_app_password': ('BLUESKY_APP_PASSWORD', 'BLUESKY_APP_PASS', 'BSKY_APP_PASSWORD'),
+    'llm_api_key': ('LLM_API_KEY', 'EXTERNAL_LLM_API_KEY', 'LLM_KEY'),
+    'llm_base_url': ('LLM_BASE_URL', 'LLM_API_BASE_URL', 'LLM_ENDPOINT', 'AI_BASE_URL'),
+    'llm_model': ('LLM_MODEL', 'LLM_MODEL_NAME'),
+    'blogger_link': ('BLOGGER_LINK', 'BLOGGER_URL', 'BLOG_URL'),
+}
+ENV_LABELS = {
+    'bluesky_username': 'BLUESKY_USERNAME',
+    'bluesky_app_password': 'BLUESKY_APP_PASSWORD',
+    'llm_api_key': 'LLM_API_KEY',
+    'llm_base_url': 'LLM_BASE_URL',
+    'llm_model': 'LLM_MODEL',
+    'blogger_link': 'BLOGGER_LINK',
+}
+
+
+def env_config():
+    return {key: env_first(*names) for key, names in ENV_VARS.items()}
+
+
+def missing_env():
+    return [ENV_LABELS[key] for key, value in env_config().items() if not value]
 
 
 def now():
@@ -132,11 +170,10 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
     os.umask(0o077)
     railway = bool(os.getenv('RAILWAY_ENVIRONMENT_ID') or os.getenv('RAILWAY_PROJECT_ID'))
     mount = os.getenv('RAILWAY_VOLUME_MOUNT_PATH')
-    if railway and data_dir is None and not mount:
-        raise RuntimeError('Railway persistent storage is required. Attach a volume at /data before deploying.')
-    root = Path(data_dir or os.getenv('DATA_DIR') or mount or (HERE / 'data')).resolve()
-    if railway and data_dir is None and (not Path(mount).is_mount() or not root.is_relative_to(Path(mount).resolve())):
-        raise RuntimeError('DATA_DIR must be on the attached Railway volume.')
+    # One-click deploy: a Railway volume at /data is used when attached, but
+    # the app no longer refuses to start without one - the DB then lives in
+    # ./data and is recreated on redeploy (images are re-synced from images/).
+    root = Path(data_dir or mount or (HERE / 'data')).resolve()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     db_path = root / 'bluehour.sqlite3'
     keyfile = root / 'bluehour.key'
@@ -144,7 +181,7 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
         raise RuntimeError('The installation key is missing. Restore bluehour.key with the database; a new key cannot decrypt settings.')
     key = persistent_key(keyfile)
     cipher = Fernet(key)
-    bytes_budget = int(os.getenv('IMAGE_STORAGE_LIMIT_BYTES', '1073741824'))
+    bytes_budget = 1073741824  # 1 GiB image library, fixed - no env var.
     started = now()
 
     app = Flask(__name__, static_folder=str(HERE / 'static'))
@@ -152,7 +189,7 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
                       MAX_CONTENT_LENGTH=UPLOAD_LIMIT, MAX_FORM_MEMORY_SIZE=512 * 1024,
                       MAX_FORM_PARTS=104, SESSION_COOKIE_HTTPONLY=True,
                       SESSION_COOKIE_SAMESITE='Strict',
-                      SESSION_COOKIE_SECURE=((railway or os.getenv('COOKIE_SECURE') == '1') if secure_cookie is None else secure_cookie),
+                      SESSION_COOKIE_SECURE=(railway if secure_cookie is None else secure_cookie),
                       PERMANENT_SESSION_LIFETIME=SESSION_TTL, SESSION_REFRESH_EACH_REQUEST=False)
 
     def connect():
@@ -186,19 +223,84 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
     def save_conf(db, section, value):
         db.execute('UPDATE settings SET value=? WHERE key=?', (dump(value), section))
 
+    def apply_env_config(db):
+        """Env-first config: the 6 posting env vars overwrite DB settings
+        on every start, so changing a Railway Variable and redeploying
+        just works. Missing vars leave the old value in place; Start
+        refuses with the exact missing var name instead of crashing boot."""
+        env = env_config()
+        cfg = get_config(db)
+        ai = cfg['ai']
+        if env['llm_base_url']:
+            try:
+                ai['endpoint'] = ext.validate_ai_endpoint(env['llm_base_url'])
+            except ServiceError:
+                pass
+        if env['llm_model']:
+            ai['model'] = env['llm_model']
+        if env['llm_api_key']:
+            ai['api_key_enc'] = cipher.encrypt(env['llm_api_key'].encode()).decode()
+        if env['llm_base_url'] or env['llm_model'] or env['llm_api_key']:
+            ai['verified_at'] = None
+            save_conf(db, 'ai', ai)
+        bsky = cfg['bluesky']
+        if env['bluesky_username']:
+            handle = env['bluesky_username'].removeprefix('@').lower()
+            if HANDLE.fullmatch(handle) and handle != bsky.get('handle'):
+                bsky.update(handle=handle, verified_at=None, did=None, display_name=None)
+        if env['bluesky_app_password']:
+            if APP_PASSWORD.fullmatch(env['bluesky_app_password']):
+                bsky['app_password_enc'] = cipher.encrypt(env['bluesky_app_password'].encode()).decode()
+                bsky.update(verified_at=None, did=None, display_name=None)
+        if env['bluesky_username'] or env['bluesky_app_password']:
+            save_conf(db, 'bluesky', bsky)
+        blog = cfg['blogger']
+        if env['blogger_link']:
+            try:
+                blog.update(url=ext.normalize_blogger_url(env['blogger_link']), enabled=True, placement='end')
+                save_conf(db, 'blogger', blog)
+            except ServiceError:
+                pass
+
+    def sync_repo_images(db):
+        """Images come only from the images/ folder in the codebase.
+        No upload in the UI or API. New files are imported (deduped by
+        sha256); files removed from the repo stay in the DB until disabled
+        in the UI, so post history is never broken by a redeploy."""
+        folder = HERE / 'images'
+        folder.mkdir(exist_ok=True)
+        added = 0
+        for path in sorted(folder.iterdir()):
+            if not path.is_file() or path.suffix.lower() not in ('.jpg', '.jpeg', '.png', '.webp'):
+                continue
+            try:
+                img = ext.normalize_upload(path.read_bytes())
+            except ServiceError:
+                continue
+            if db.execute('SELECT 1 FROM images WHERE sha256=? AND deleted=0', (img['sha256'],)).fetchone():
+                continue
+            db.execute('INSERT INTO images(id,name,width,height,data,thumbnail,sha256,created_at) VALUES (?,?,?,?,?,?,?,?)',
+                       (uuid.uuid4().hex, path.name, img['width'], img['height'], img['data'], img['thumbnail'], img['sha256'], now()))
+            added += 1
+        return added
+
     with db_conn() as db:
         db.execute('PRAGMA journal_mode=WAL')
         db.executescript(SCHEMA)
         with transaction(db):
             if not db.execute('SELECT 1 FROM admin').fetchone():
-                user = admin_username if admin_username is not None else os.getenv('ADMIN_USERNAME', 'admin')
-                password = admin_password if admin_password is not None else os.getenv('ADMIN_PASSWORD', '')
+                user = admin_username if admin_username is not None else env_first('ADMIN_USERNAME') or 'admin'
+                password = admin_password if admin_password is not None else env_first('ADMIN_PASSWORD', 'ADMIN_MASTER_KEY')
                 if not US_CI.fullmatch(user) or not 12 <= len(password) <= 128:
-                    raise RuntimeError('Set ADMIN_USERNAME (2–64 letters, digits, or ._@-) and ADMIN_PASSWORD (12–128 characters) for the first launch.')
+                    raise RuntimeError('Set ADMIN_PASSWORD (12-128 characters) for the first launch. Login username is admin.')
                 db.execute('INSERT INTO admin VALUES (1,?,?)', (user, generate_password_hash(password, method='scrypt')))
                 audit(db, 'BlueHour was initialized. Automation is paused.')
             for name, value in DEFAULTS.items():
                 db.execute('INSERT OR IGNORE INTO settings(key,value) VALUES (?,?)', (name, dump(value)))
+            apply_env_config(db)
+            added_images = sync_repo_images(db)
+            if added_images:
+                audit(db, f'Added {added_images} image{"s" if added_images != 1 else ""} from the images/ folder.')
     dummy_hash = generate_password_hash(secrets.token_urlsafe(24), method='scrypt')
     runner = Runner(connect, get_config)
     app.extensions.update(bluehour_runner=runner, bluehour_db=connect, bluehour_config=get_config)
@@ -402,7 +504,7 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
             media = media_stats(db, a)
             counts.update(images=media['images'], available=media['available'])
             recent = [dict(r) for r in db.execute(f'SELECT {JOB_FIELDS} FROM jobs j LEFT JOIN images i ON i.id=j.image_id ORDER BY j.created_at DESC,j.id DESC LIMIT 5')]
-            return jsonify(stats=counts, settings=settings, next_run=next_occurrence(a, t), last_success=last,
+            return jsonify(stats=counts, settings=settings, next_run=next_occurrence(a, t) if a['enabled'] else None, last_success=last,
                            recent=recent, activity=logs(db, 8), worker_alive=heartbeat(db)[0])
 
     @app.get('/api/config')
@@ -414,145 +516,90 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
     @app.put('/api/config/<section>')
     @guard
     def set_config(section):
-        if section not in DEFAULTS:
-            raise InputError('Unknown settings section.', 404)
+        # Only the schedule is editable in the UI now. AI / Bluesky /
+        # Blogger come from env vars only, so those sections are read-only.
+        if section != 'automation':
+            raise InputError('This setting comes from env vars only.', 404)
         data = payload()
         with db_conn() as db, transaction(db):
             settings = get_config(db)
             old = json.loads(db.execute('SELECT value FROM settings WHERE key=?', (section,)).fetchone()[0])
             val = old.copy()
-            if section == 'ai':
-                val['provider'] = clean_text(data, 'provider', old['provider'], 20)
-                if val['provider'] not in ('openai','openrouter','compatible'):
-                    raise InputError('Choose a supported OpenAI-compatible provider.')
-                val['endpoint'] = ext.validate_ai_endpoint(clean_text(data, 'endpoint', old['endpoint'], 500))
-                val['model'] = clean_text(data, 'model', old['model'], 160)
-                if not val['model']:
-                    raise InputError('Enter a vision-capable model name.')
-                val['prompt'] = clean_text(data, 'prompt', old['prompt'], 6000)
-                temp = data.get('temperature', old['temperature'])
-                if type(temp) not in (int,float) or not 0 <= temp <= 2:
-                    raise InputError('Temperature must be between 0 and 2.')
-                val['temperature'] = temp
-                val['emojis'] = flag(data,'emojis',old['emojis'])
-                val['hashtags'] = flag(data,'hashtags',old['hashtags'])
-                secret = clean_text(data,'api_key',limit=2048)
-                if secret:
-                    if not secret.isascii() or any(ord(c) < 33 or ord(c) > 126 for c in secret):
-                        raise InputError('Enter a valid API key without spaces.')
-                    val['api_key_enc'] = cipher.encrypt(secret.encode()).decode()
-                elif val['endpoint'] != old['endpoint'] or flag(data, 'disconnect', False):
-                    val.pop('api_key_enc', None)
-                if secret or flag(data, 'disconnect', False) or any(val[k] != old[k] for k in ('provider','endpoint','model','temperature')):
-                    val['verified_at'] = None
-            elif section == 'bluesky':
-                val['handle'] = clean_text(data,'handle',old['handle'],253).removeprefix('@').lower()
-                if val['handle'] and not HANDLE.fullmatch(val['handle']):
-                    raise InputError('Enter your Bluesky handle, such as you.bsky.social.')
-                secret = clean_text(data,'app_password',limit=100)
-                if flag(data,'disconnect',False):
-                    val.update(handle='', verified_at=None, did=None, display_name=None)
-                    val.pop('app_password_enc', None)
-                elif secret or val['handle'] != old['handle']:
-                    if secret:
-                        if not val['handle'] or not APP_PASSWORD.fullmatch(secret):
-                            raise InputError('Enter a Bluesky App Password (xxxx-xxxx-xxxx-xxxx), not your account password.')
-                        val['app_password_enc'] = cipher.encrypt(secret.encode()).decode()
-                    else:
-                        val.pop('app_password_enc', None)
-                    val.update(verified_at=None, did=None, display_name=None)
-            elif section == 'blogger':
-                url = clean_text(data,'url',old['url'],2000)
-                val['url'] = ext.normalize_blogger_url(url) if url else ''
-                val['enabled'] = flag(data,'enabled',old['enabled'])
-                if val['enabled'] and not val['url']:
-                    raise InputError('Add an HTTPS article URL before enabling link attachment.')
-                # Also ensure a link fits in one Bluesky post.
-                if val['url']:
-                    ext.format_caption('', {**val, 'enabled': True})
-                val['placement'] = clean_text(data,'placement',old['placement'],10)
-                if val['placement'] not in ('start','end'):
-                    raise InputError('Choose Start or End for link placement.')
-            else:
-                val['enabled'] = flag(data,'enabled',old['enabled'])
-                val['reuse'] = flag(data,'reuse',old['reuse'])
-                val['timezone'] = clean_text(data,'timezone',old['timezone'],100)
-                try:
-                    if val['timezone'] not in zones:
-                        raise ZoneInfoNotFoundError(val['timezone'])
-                    ZoneInfo(val['timezone'])
-                except (ZoneInfoNotFoundError, ValueError):
-                    raise InputError('Choose an IANA timezone.') from None
-                times = data.get('times', old['times'])
-                if not isinstance(times,list) or not 1 <= len(times) <= 12 or not all(isinstance(x,str) and TIME.fullmatch(x) for x in times) or len(set(times)) != len(times):
-                    raise InputError('Enter 1–12 different daily times in HH:MM format.')
-                val['times'] = sorted(times)
-                avoid = data.get('avoid_recent', old['avoid_recent'])
-                if type(avoid) is not int or not 0 <= avoid <= 100:
-                    raise InputError('Recently used image count must be between 0 and 100.')
-                val['avoid_recent'] = avoid
-                if val['enabled'] and not old['enabled']:
-                    verify_ready(settings, ai_needed=True)
-                    choose_image(db, val)
-                if val['enabled'] != old['enabled'] or val['timezone'] != old['timezone'] or val['times'] != old['times']:
-                    val['enabled_since'] = now()
-                    db.execute("UPDATE jobs SET status='failed',error='This slot was canceled by a schedule change.',next_attempt=NULL WHERE kind='scheduled' AND status='queued' AND attempts=0")
+            val['reuse'] = flag(data, 'reuse', old['reuse'])
+            val['timezone'] = clean_text(data, 'timezone', old['timezone'], 100)
+            try:
+                if val['timezone'] not in zones:
+                    raise ZoneInfoNotFoundError(val['timezone'])
+                ZoneInfo(val['timezone'])
+            except (ZoneInfoNotFoundError, ValueError):
+                raise InputError('Choose an IANA timezone.') from None
+            times = data.get('times', old['times'])
+            if not isinstance(times, list) or not 1 <= len(times) <= 12 or not all(isinstance(x, str) and TIME.fullmatch(x) for x in times) or len(set(times)) != len(times):
+                raise InputError('Enter 1-12 different daily times in HH:MM format.')
+            val['times'] = sorted(times)
+            avoid = data.get('avoid_recent', old['avoid_recent'])
+            if type(avoid) is not int or not 0 <= avoid <= 100:
+                raise InputError('Recently used image count must be between 0 and 100.')
+            val['avoid_recent'] = avoid
+            if val['timezone'] != old['timezone'] or val['times'] != old['times']:
+                val['enabled_since'] = now()
+                db.execute("UPDATE jobs SET status='failed',error='This slot was canceled by a schedule change.',next_attempt=NULL WHERE kind='scheduled' AND status='queued' AND attempts=0")
             save_conf(db, section, val)
-            if section in ('ai','bluesky') and not val.get('verified_at') and settings['automation']['enabled']:
-                a = settings['automation']
-                a.update(enabled=False, enabled_since=now())
-                save_conf(db, 'automation', a)
-                audit(db, 'Automation paused because an integration needs verification.', 'warning')
-            audit(db, {'ai':'AI settings updated.','bluesky':'Bluesky connection settings updated.','blogger':'Article link settings updated.','automation': 'Automation schedule saved.' if val.get('enabled') else 'Automation paused; settings saved.'}[section])
+            audit(db, 'Automation schedule saved.')
             return jsonify(get_config(db)[section])
+
+    @app.post('/api/automation/start')
+    @guard
+    def automation_start():
+        payload()
+        missing = missing_env()
+        if missing:
+            raise InputError('Set these in Railway Variables first: ' + ', '.join(missing) + '.', 409)
+        with db_conn() as db:
+            settings = get_config(db, True)
+            if settings['automation']['enabled']:
+                return jsonify(enabled=True, next_run=next_occurrence(settings['automation'], now()), message='Automation is already running.')
+            # Live check first - Start only succeeds if both services work.
+            try:
+                ext.test_ai(settings['ai'])
+                conn = ext.bsky_login(settings['bluesky'])
+            except ServiceError as error:
+                with db_conn() as db2:
+                    audit(db2, 'Automation start failed: connection test failed.', 'warning')
+                raise error
+            with transaction(db):
+                val = json.loads(db.execute('SELECT value FROM settings WHERE key=?', ('ai',)).fetchone()[0])
+                val['verified_at'] = now()
+                save_conf(db, 'ai', val)
+                val = json.loads(db.execute('SELECT value FROM settings WHERE key=?', ('bluesky',)).fetchone()[0])
+                val.update({k: conn.get(k) for k in ('did', 'display_name', 'handle')}, verified_at=now())
+                save_conf(db, 'bluesky', val)
+                a = json.loads(db.execute('SELECT value FROM settings WHERE key=?', ('automation',)).fetchone()[0])
+                choose_image(db, a)
+                a.update(enabled=True, enabled_since=now())
+                save_conf(db, 'automation', a)
+                audit(db, 'Automation started.')
+                return jsonify(enabled=True, next_run=next_occurrence(a, now()), message='Automation started.')
+
+    @app.post('/api/automation/stop')
+    @guard
+    def automation_stop():
+        payload()
+        with db_conn() as db, transaction(db):
+            a = json.loads(db.execute('SELECT value FROM settings WHERE key=?', ('automation',)).fetchone()[0])
+            if not a['enabled']:
+                return jsonify(enabled=False, next_run=None, message='Automation is already stopped.')
+            a.update(enabled=False)
+            save_conf(db, 'automation', a)
+            db.execute("UPDATE jobs SET status='failed',error='Stopped by user.',next_attempt=NULL WHERE kind='scheduled' AND status='queued' AND attempts=0")
+            audit(db, 'Automation stopped.')
+            return jsonify(enabled=False, next_run=None, message='Automation stopped.')
 
     def verify_ready(cfg, ai_needed):
         if not cfg['bluesky'].get('verified_at') or not cfg['bluesky'].get('did'):
             raise InputError('Save and verify your Bluesky connection first.', 409)
         if ai_needed and not cfg['ai'].get('verified_at'):
             raise InputError('Save and test your vision model first.', 409)
-
-    def record_cooldown(key, seconds):
-        with db_conn() as db, transaction(db):
-            row = db.execute('SELECT value FROM runtime WHERE key=?', (key,)).fetchone()
-            if row and now() - int(row['value']) < seconds:
-                raise InputError('Please wait a few seconds before trying again.', 429)
-            db.execute('INSERT OR REPLACE INTO runtime VALUES (?,?)', (key, str(now())))
-
-    @app.post('/api/test/<section>')
-    @guard
-    def test(section):
-        payload()
-        if section not in ('ai','bluesky'):
-            raise InputError('Unknown integration.',404)
-        record_cooldown('connection_test_' + section, 4)
-        with db_conn() as db:
-            settings = get_config(db, True)
-            chain = db.execute('SELECT value FROM settings WHERE key=?', (section,)).fetchone()[0]
-        if section == 'ai' and not settings['ai'].get('api_key'):
-            raise InputError('Save the API key before testing.')
-        if section == 'bluesky' and not settings['bluesky'].get('app_password'):
-            raise InputError('Save your handle and App Password before testing.')
-        try:
-            if section == 'ai':
-                ext.test_ai(settings['ai'])
-                updates = {}
-                message = 'Vision model verified using a sample image.'
-            else:
-                conn = ext.bsky_login(settings['bluesky'])
-                updates = {k:conn.get(k) for k in ('did','display_name','handle')}
-                message = 'Bluesky is connected.'
-        except ServiceError as error:
-            with db_conn() as db:
-                audit(db, f'{"AI" if section == "ai" else "Bluesky"} connection test failed.', 'warning')
-            raise error
-        with db_conn() as db, transaction(db):
-            val = json.loads(chain)
-            val.update(updates, verified_at=now())
-            if db.execute('UPDATE settings SET value=? WHERE key=? AND value=?', (dump(val),section,chain)).rowcount != 1:
-                raise InputError('These settings changed during the test. Test again.',409)
-            audit(db,message)
-        return jsonify(message=message)
 
     zones = sorted(available_timezones() | {'UTC'})
 
@@ -579,50 +626,6 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
             return jsonify(items=rows[:PAGE], next_offset=at+PAGE if len(rows)>PAGE else None,
                            stats=media_stats(db,get_config(db)['automation']))
 
-    @app.post('/api/images')
-    @guard
-    def upload():
-        files = request.files.getlist('files')
-        if not files or len(files)>100:
-            raise InputError('Select between 1 and 100 files.')
-        added=0; skipped=0; warnings=[]; seen=0; expanded=0
-        truncated = False
-        for uploaded in files:
-            if truncated:
-                break
-            try:
-                entries = ext.expand_upload(uploaded.filename or 'Image', uploaded.stream.read(UPLOAD_LIMIT + 1))
-                for label, raw in entries:
-                    seen += 1; expanded += len(raw)
-                    if seen > 250 or expanded > 200 * 1024 * 1024:
-                        warnings.append('Batch limit reached. Upload remaining images in another request.')
-                        truncated = True
-                        break
-                    try:
-                        img = ext.normalize_upload(raw)
-                    except ServiceError as error:
-                        warnings.append(f'{label}: {error}'); skipped += 1
-                        continue
-                    with db_conn() as db, transaction(db):
-                        if db.execute('SELECT 1 FROM images WHERE sha256=? AND deleted=0', (img['sha256'],)).fetchone():
-                            skipped += 1
-                            warnings.append(f'{label}: already in the library.')
-                            continue
-                        used = db.execute('SELECT coalesce(sum(length(data)+length(thumbnail)),0) FROM images WHERE data IS NOT NULL').fetchone()[0]
-                        if used + len(img['data']) + len(img['thumbnail']) > bytes_budget:
-                            skipped += 1; truncated = True
-                            warnings.append('The image storage quota has been reached.')
-                            break
-                        db.execute('INSERT INTO images(id,name,width,height,data,thumbnail,sha256,created_at) VALUES (?,?,?,?,?,?,?,?)',
-                                   (uuid.uuid4().hex,label,img['width'],img['height'],img['data'],img['thumbnail'],img['sha256'],now()))
-                        added += 1
-            except ServiceError as error:
-                warnings.append(str(error)); skipped += 1
-        if added:
-            with db_conn() as db:
-                audit(db, f'Added {added} image{"s" if added != 1 else ""} to the library.')
-        return jsonify(added=added, skipped=skipped, warnings=warnings[:20])
-
     @app.get('/api/images/<iid>/<size>')
     @guard
     def image_file(iid, size):
@@ -647,62 +650,6 @@ def create_app(data_dir=None, *, admin_username=None, admin_password=None, secur
                 raise InputError('That image was not found.',404)
             audit(db, 'Image enabled.' if enabled else 'Image disabled.')
         return jsonify(enabled=enabled)
-
-    @app.delete('/api/images/<iid>')
-    @guard
-    def image_delete(iid):
-        with db_conn() as db, transaction(db):
-            if db.execute("SELECT 1 FROM jobs WHERE image_id=? AND status IN ('queued','running','retry')", (iid,)).fetchone():
-                raise InputError('This image is attached to a pending post. Wait for the post to finish before deleting it.',409)
-            if not db.execute('UPDATE images SET enabled=0,deleted=1,data=NULL,thumbnail=NULL WHERE id=? AND deleted=0', (iid,)).rowcount:
-                raise InputError('That image was not found.',404)
-            audit(db,'Image deleted from the library.')
-        return jsonify(ok=True)
-
-    @app.post('/api/preview')
-    @guard
-    def preview():
-        data = payload()
-        iid = clean_text(data,'image_id',limit=64) or None
-        record_cooldown('preview_cooldown', 3)
-        with db_conn() as db:
-            cfg = get_config(db,True)
-            if not cfg['ai'].get('verified_at'):
-                raise InputError('Save and test your vision model first.',409)
-            selected = choose_image(db,cfg['automation'],iid)
-            recent = [r[0] for r in db.execute("SELECT caption FROM jobs WHERE status='succeeded' AND caption IS NOT NULL ORDER BY published_at DESC LIMIT 8")]
-        text,alt = ext.generate_caption(cfg['ai'],selected['data'],recent)
-        return jsonify(image_id=selected['id'],caption=ext.format_caption(text,cfg['blogger']),alt=alt)
-
-    @app.post('/api/publish')
-    @guard
-    def publish():
-        data = payload()
-        try:
-            jid = uuid.UUID(clean_text(data,'request_id',limit=38)).hex
-        except ValueError:
-            raise InputError('A valid publish request ID is required.') from None
-        iid = clean_text(data,'image_id',limit=64) or None
-        caption = clean_text(data,'caption',limit=3500) or None
-        alt = clean_text(data,'alt',limit=1000)
-        if caption and not iid:
-            raise InputError('Choose an image for the edited caption.')
-        with db_conn() as db, transaction(db):
-            if db.execute('SELECT 1 FROM jobs WHERE id=?',(jid,)).fetchone():
-                return jsonify(job=job(db,jid)),202
-            cfg = get_config(db)
-            verify_ready(cfg,ai_needed=not caption)
-            choose_image(db,cfg['automation'],iid)
-            if db.execute("SELECT count(*) FROM jobs WHERE kind='manual' AND status IN ('queued','running','retry')").fetchone()[0] >= 5:
-                raise InputError('Five manual posts are already pending. Check Post History.',409)
-            caption = ext.format_caption(caption,cfg['blogger']) if caption else None
-            if caption and db.execute("SELECT 1 FROM jobs WHERE caption=? AND image_id=? AND status!='failed' AND created_at>=?", (caption,iid,now()-86400)).fetchone():
-                raise InputError('An identical post with this image was already queued in the last 24 hours.',409)
-            t = now()
-            db.execute('''INSERT INTO jobs(id,kind,rkey,status,created_at,next_attempt,image_id,caption,alt,did)
-                          VALUES (?,'manual',?,'queued',?,?,?,?,?,?)''', (jid,make_rkey(),t,t,iid,caption,alt if caption else None,cfg['bluesky']['did']))
-            audit(db,'Manual post queued.')
-            return jsonify(job=job(db,jid)),202
 
     @app.get('/api/history')
     @guard

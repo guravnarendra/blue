@@ -342,11 +342,20 @@ def _blogger_value(blogger: dict, key: str, aliases: tuple[str, ...] = ()) -> st
 
 
 def format_caption(caption: str, blogger: dict) -> str:
-    """Apply blogger prefix/link/suffix and fit Bluesky's text limits safely."""
+    """Apply blogger prefix/link/suffix and fit Bluesky's text limits safely.
+
+    The link is only added when the blogger setting is enabled (a missing
+    'enabled' key means enabled, for direct callers/tests) and it honours
+    placement='start' (link first) or 'end' (link last, the default).
+    """
     if not isinstance(caption, str) or not isinstance(blogger, dict):
         raise ServiceError('Caption configuration is invalid')
+    enabled = blogger.get('enabled', True)
     url_raw = _blogger_value(blogger, 'url', ('blogger_url', 'link'))
-    url = normalize_blogger_url(url_raw) if url_raw else ''
+    url = normalize_blogger_url(url_raw) if (url_raw and enabled) else ''
+    placement = _blogger_value(blogger, 'placement', ()) or 'end'
+    if placement not in ('start', 'end'):
+        placement = 'end'
     start = _blogger_value(blogger, 'start', ('start_text', 'prefix'))
     end = _blogger_value(blogger, 'end', ('end_text', 'suffix'))
     body = caption.strip()
@@ -357,6 +366,8 @@ def format_caption(caption: str, blogger: dict) -> str:
         body = re.sub(r'\n[ \t]*\n+', '\n\n', body).strip()
 
     def compose(core: str) -> str:
+        if placement == 'start':
+            return '\n'.join(part for part in (start, url, core, end) if part)
         return '\n'.join(part for part in (start, core, url, end) if part)
 
     result = compose(body)
